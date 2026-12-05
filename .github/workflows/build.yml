@@ -68,6 +68,25 @@ jobs:
         run: cargo build --locked --release --target '${{ matrix.rust-target }}'
       - name: Install pinned SDK packer
         run: cargo install --locked --git https://github.com/NoName-Audio/player-plugins.git --rev c4f527902f130424dbc217c6006fc42a583a7b86 player-plugin-sdk --bin player-plugin-pack
+      - name: Install MSYS2 build tools on Windows
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          path-type: inherit
+          install: make curl
+      - name: Initialize native MSVC on Windows
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.target == 'windows-aarch64' && 'arm64' || 'x64' }}
+      - name: Bundle private FFmpeg (Unix)
+        if: runner.os != 'Windows'
+        run: bash tools/bundle-ffmpeg.sh '${{ matrix.target }}' bundled-runtimes
+      - name: Bundle private FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash tools/bundle-ffmpeg.sh '${{ matrix.target }}' bundled-runtimes
       - name: Bundle verified runtimes and package
         env:
           TARGET_KEY: ${{ matrix.target }}

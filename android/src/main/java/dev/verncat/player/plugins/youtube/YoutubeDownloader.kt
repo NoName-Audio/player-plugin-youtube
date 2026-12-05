@@ -1,6 +1,7 @@
 package dev.verncat.player.plugins.youtube
 
 import android.content.Context
+import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
@@ -13,6 +14,12 @@ import org.json.JSONObject
 
 internal const val SEARCH_RESULT_LIMIT = 120
 private val playlistIdPattern = Regex("[A-Za-z0-9_-]{1,128}")
+
+internal data class SearchResults(val entries: JSONArray, val album: String, val albumArtist: String)
+
+internal fun JSONObject.metadataText(vararg fields: String): String = fields.firstNotNullOfOrNull {
+    (opt(it) as? String)?.trim()?.takeIf(String::isNotEmpty)
+}.orEmpty()
 
 internal fun playlistSearchUrl(query: String): String? {
     val uri = try { URI(query) } catch (_: URISyntaxException) { return null }
@@ -58,7 +65,7 @@ object YoutubeDownloader {
             try { update(context) } catch (_: IllegalStateException) { /* Keep using the installed version; settings show the error. */ }
         }
     }
-    fun search(context: Context, query: String): JSONArray {
+    internal fun search(context: Context, query: String): SearchResults {
         require(query.isNotBlank() && query.length <= 500) { "Invalid YouTube query" }
         val playlistUrl = playlistSearchUrl(query)
         val videoUrl = if (playlistUrl == null) videoId(query)?.let { "https://www.youtube.com/watch?v=$it" } else null
@@ -75,7 +82,12 @@ object YoutubeDownloader {
             if (videoUrl != null) addOption("--no-playlist")
         }
         val response = JSONObject(YoutubeDL.execute(request, redirectErrorStream = false).out)
-        return if (videoUrl != null) JSONArray().put(response) else response.getJSONArray("entries")
+        val album = if (playlistUrl != null) response.metadataText("title", "playlist_title") else ""
+        val albumArtist = if (album.isNotEmpty()) {
+            response.metadataText("channel", "uploader", "playlist_channel", "playlist_uploader").ifEmpty { "Various Artists" }
+        } else ""
+        val entries = if (videoUrl != null) JSONArray().put(response) else response.getJSONArray("entries")
+        return SearchResults(entries, album, albumArtist)
     }
 
     /** Blocking; returns a completed media file owned by the caller. */
@@ -88,6 +100,7 @@ object YoutubeDownloader {
             "Expected an HTTP or HTTPS video URL"
         }
         prepare(context)
+        if (video) FFmpeg.init(context)
         if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
             throw IOException("Cannot create download directory: $directory")
         }
@@ -105,10 +118,17 @@ object YoutubeDownloader {
                 addOption("--no-playlist")
                 addOption("--playlist-items", "1")
                 addOption("--newline")
-                val format = if (video) "[ext=mp4][vcodec^=avc1][acodec^=mp4a]" else "[ext=webm][acodec=opus][vcodec=none]"
-                val best = if (video) "best" else "bestaudio"
-                val worst = if (video) "worst" else "worstaudio"
-                addOption("--format", (if (saveData) worst else best) + format)
+                if (video) {
+                    // Fail if the merger is unavailable rather than publishing an unmerged track.
+                    addOption("--abort-on-error")
+                    addOption("--format", if (saveData) {
+                        "worst[ext=mp4][vcodec^=avc1][acodec^=mp4a]/worstvideo+worstaudio/worst[ext~='^(mp4|webm)$']"
+                    } else "bestvideo+bestaudio/best[ext~='^(mp4|webm)$']")
+                    addOption("--merge-output-format", "webm/mp4")
+                } else {
+                    val format = if (saveData) "worstaudio" else "bestaudio"
+                    addOption("--format", "$format[ext=webm][acodec=opus][vcodec=none]")
+                }
                 addOption("--fixup", "never")
                 addOption("--paths", stage.absolutePath)
                 addOption("--restrict-filenames")
@@ -117,12 +137,12 @@ object YoutubeDownloader {
             YoutubeDL.execute(request, redirectErrorStream = false) { percent, _, _ ->
                 if (percent.isFinite() && percent >= 0f) onProgress(percent.coerceAtMost(100f))
             }
-            val extension = if (video) "mp4" else "webm"
-            val audio = stage.listFiles()?.singleOrNull { it.isFile && it.extension == extension }
-                ?: throw IOException("yt-dlp did not produce one $extension file")
-            val result = File(directory, audio.name)
-            if (audio.length() == 0L || !audio.renameTo(result)) {
-                throw IOException("Could not publish downloaded audio")
+            val media = stage.listFiles()?.singleOrNull {
+                it.isFile && (it.extension == "webm" || video && it.extension == "mp4")
+            } ?: throw IOException(if (video) "yt-dlp did not produce one MP4 or WebM video" else "yt-dlp did not produce one webm file")
+            val result = File(directory, media.name)
+            if (media.length() == 0L || !media.renameTo(result)) {
+                throw IOException("Could not publish downloaded media")
             }
             return result
         } finally {

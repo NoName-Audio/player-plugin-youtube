@@ -56,7 +56,9 @@ impl Plugin {
     }
     fn resource(&self, id: &str) -> Value {
         let r = &self.results[id];
-        json!({"pluginId":"player.youtube","resourceId":id,"title":r["title"],"artist":r["artist"],"album":"","durationSeconds":r["duration"],"coverHash":r["coverHash"]})
+        json!({"pluginId":"player.youtube","resourceId":id,"title":r["title"],"artist":r["artist"],
+            "album":r["album"].as_str().unwrap_or(""),"albumArtist":r["albumArtist"].as_str().unwrap_or(""),
+            "durationSeconds":r["duration"],"coverHash":r["coverHash"]})
     }
     fn clear_intents(&mut self, id: &str) {
         self.previews.remove(id); self.saves.remove(id); self.pending.remove(id);
@@ -235,7 +237,7 @@ impl Plugin {
                 let runtime = host.call("runtime.directory",json!({}))?;
                 self.runtime = PathBuf::from(runtime["path"].as_str().ok_or("Invalid runtime directory")?);
                 if !self.runtime.is_absolute() { return Err("Runtime directory must be absolute".into()); }
-                for name in if cfg!(windows) { ["yt-dlp.exe", "deno.exe"] } else { ["yt-dlp", "deno"] } {
+                for name in if cfg!(windows) { ["yt-dlp.exe", "deno.exe", "ffmpeg.exe"] } else { ["yt-dlp", "deno", "ffmpeg"] } {
                     if !self.runtime.join(name).is_file() { return Err(format!("Bundled runtime missing: {name}; reinstall the YouTube plugin")); }
                 }
                 let root = host.call("storage.staging",json!({}))?;
@@ -348,7 +350,7 @@ mod tests {
     fn activation_resolves_only_packaged_executables() {
         let root = std::env::temp_dir().join(format!("youtube-activation-{}",std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        for name in if cfg!(windows) { ["yt-dlp.exe", "deno.exe"] } else { ["yt-dlp", "deno"] } {
+        for name in if cfg!(windows) { ["yt-dlp.exe", "deno.exe", "ffmpeg.exe"] } else { ["yt-dlp", "deno", "ffmpeg"] } {
             std::fs::write(root.join(name),b"fixture").unwrap();
         }
         let directory = root.clone();

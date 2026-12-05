@@ -74,13 +74,16 @@ class YoutubePluginService(context: Context) {
         }
         if (method == "search") {
             val query = args.getString("query").trim()
-            val entries = YoutubeDownloader.search(runtime, query)
+            val search = YoutubeDownloader.search(runtime, query)
+            val entries = search.entries
             results.clear()
             for (index in 0 until minOf(entries.length(), SEARCH_RESULT_LIMIT)) {
                 val entry = entries.optJSONObject(index) ?: continue
                 val id = entry.optString("id").takeIf(videoIdPattern::matches) ?: continue
-                results[id] = JSONObject().put("id", id).put("title", entry.optString("title", id))
-                    .put("subtitle", entry.optString("uploader", ""))
+                val title = entry.metadataText("title").takeIf(String::isNotEmpty) ?: continue
+                results[id] = JSONObject().put("id", id).put("title", title)
+                    .put("subtitle", entry.metadataText("channel", "uploader", "artist"))
+                    .put("album", search.album).put("albumArtist", search.albumArtist)
                     .put("actions", JSONArray().put(JSONObject().put("id", "play").put("label", "Preview").put("downloadOptions", true))
                         .put(JSONObject().put("id", "save").put("label", "Save to library").put("downloadOptions", true)))
             }
@@ -155,11 +158,13 @@ class YoutubePluginService(context: Context) {
         val options = args.getJSONObject("payload")
         val id = options.getString("resourceId")
         val result = requireNotNull(results[id]) { "Search again to restore this result" }
-        val title = result.optString("title", id)
+        val title = result.getString("title")
         val key = DownloadKey(id, options.optBoolean("video"), options.optBoolean("saveData"))
         val resource = JSONObject().put("pluginId", pluginId()).put("resourceId", id)
             .put("title", title)
             .put("artist", result.optString("subtitle", ""))
+            .put("album", result.getString("album"))
+            .put("albumArtist", result.getString("albumArtist"))
         fun register(file: File): String = invoke("media.register", JSONObject().put("path", file.absolutePath)
             .put("state", "completed").put("resource", resource)) as String
         fun save(token: String) {

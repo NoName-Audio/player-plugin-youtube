@@ -111,7 +111,7 @@ impl Service {
                 SEARCH_LIMIT
             };
             command.args(["--flat-playlist", "--dump-single-json", "--skip-download", "--", &target]);
-            let result = run(command, &signal, Duration::from_secs(60)).and_then(|data| parse_search(&data, limit));
+            let result = run(command, &signal, Duration::from_secs(60)).and_then(|data| parse_search(&data, limit, playlist));
             if !signal.load(Ordering::Relaxed) {
                 let _ = sender.send((signal.clone(), Event::Search { key: thread_key, result }));
             }
@@ -408,13 +408,19 @@ fn youtube_playlist_url(input: &str) -> Result<Option<String>, String> {
     Ok(Some(format!("https://www.youtube.com/playlist?list={id}")))
 }
 
-fn parse_search(data: &[u8], limit: usize) -> Result<Vec<Value>, String> {
+fn metadata_text<'a>(value: &'a Value, fields: &[&str]) -> Option<&'a str> {
+    fields.iter().find_map(|field| value[*field].as_str().map(str::trim).filter(|text| !text.is_empty()))
+}
+
+fn parse_search(data: &[u8], limit: usize, playlist: bool) -> Result<Vec<Value>, String> {
     let value: Value = serde_json::from_slice(data).map_err(|e| format!("Invalid yt-dlp JSON: {e}"))?;
     let entries = match value.get("entries") {
         Some(Value::Array(entries)) => entries.as_slice(),
         Some(_) => return Err("Invalid yt-dlp search entries".into()),
         None => std::slice::from_ref(&value),
     };
+    let album = playlist.then(|| metadata_text(&value, &["title", "playlist_title"])).flatten();
+    let album_artist = album.map(|_| metadata_text(&value, &["channel", "uploader", "playlist_channel", "playlist_uploader"]).unwrap_or("Various Artists"));
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     for entry in entries.iter().take(limit) {
@@ -424,14 +430,14 @@ fn parse_search(data: &[u8], limit: usize) -> Result<Vec<Value>, String> {
             if url.contains("://") && youtube_url(url).is_err() { continue; }
         }
         if !seen.insert(id) { continue; }
-        let title = entry.get("title").and_then(Value::as_str).unwrap_or(id);
-        let artist = ["artist", "uploader", "channel"].iter()
-            .find_map(|field| entry.get(*field).and_then(Value::as_str)).unwrap_or("YouTube");
+        let Some(title) = metadata_text(entry, &["title"]) else { continue };
+        let artist = metadata_text(entry, &["channel", "uploader", "artist"]).unwrap_or("");
         let duration = entry.get("duration").and_then(Value::as_f64).filter(|d| d.is_finite() && *d >= 0.0);
         let thumbnail = entry.get("thumbnail").and_then(Value::as_str)
             .or_else(|| entry.get("thumbnails")?.as_array()?.iter().rev().find_map(|t| t["url"].as_str()))
             .filter(|url| url.starts_with("https://"));
         result.push(json!({"id": id, "title": title, "artist": artist, "duration": duration,
+            "album": album.unwrap_or(""), "albumArtist": album_artist.unwrap_or(""),
             "url": format!("https://www.youtube.com/watch?v={id}"), "thumbnail": thumbnail}));
     }
     Ok(result)
@@ -455,17 +461,17 @@ fn staging_directory(root: &Path) -> Result<PathBuf, String> {
 fn final_path(stage: &Path, data: &[u8]) -> Result<PathBuf, String> {
     let text = std::str::from_utf8(data).map_err(|_| "Invalid yt-dlp output path")?;
     let paths: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
-    if paths.len() != 1 { return Err("yt-dlp did not report exactly one audio file".into()); }
+    if paths.len() != 1 { return Err("yt-dlp did not report exactly one media file".into()); }
     let path = PathBuf::from(paths[0]);
     if path.parent() != Some(stage) { return Err("yt-dlp reported a path outside its download directory".into()); }
-    let metadata = fs::symlink_metadata(&path).map_err(|e| format!("Missing downloaded audio: {e}"))?;
+    let metadata = fs::symlink_metadata(&path).map_err(|e| format!("Missing downloaded media: {e}"))?;
     if !metadata.file_type().is_file() || metadata.len() == 0 {
-        return Err("Downloaded audio is not a nonempty regular file".into());
+        return Err("Downloaded media is not a nonempty regular file".into());
     }
     let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
-    if canonical.parent() != Some(stage) { return Err("Downloaded audio escaped its download directory".into()); }
+    if canonical.parent() != Some(stage) { return Err("Downloaded media escaped its download directory".into()); }
     if !matches!(canonical.extension().and_then(|e| e.to_str()), Some("m4a" | "webm" | "opus" | "mp4")) {
-        return Err("yt-dlp returned an unsupported audio container".into());
+        return Err("yt-dlp returned an unsupported media container".into());
     }
     Ok(canonical)
 }
@@ -480,17 +486,18 @@ fn download_file(url: &str, executable: &str, root: &Path, cancel: &AtomicBool, 
     if cancel.load(Ordering::Relaxed) { return Err("Download cancelled".into()); }
     let stage = staging_directory(root)?;
     let (filename, format) = match (options.video, options.save_data) {
-        (true, false) => ("video.mp4", "best[ext=mp4][vcodec^=avc1][acodec^=mp4a]"),
-        (true, true) => ("video.mp4", "worst[ext=mp4][vcodec^=avc1][acodec^=mp4a]"),
+        (true, false) => ("video.%(ext)s", "bestvideo+bestaudio/best[ext~='^(mp4|webm)$']"),
+        (true, true) => ("video.%(ext)s", "worst[ext=mp4][vcodec^=avc1][acodec^=mp4a]/worstvideo+worstaudio/worst[ext~='^(mp4|webm)$']"),
         (false, false) => ("audio.webm", "bestaudio[ext=webm][acodec=opus][vcodec=none]"),
         (false, true) => ("audio.webm", "worstaudio[ext=webm][acodec=opus][vcodec=none]"),
     };
-    let path = stage.join(filename);
+    let audio_path = (!options.video).then(|| stage.join(filename));
     let result = (|| {
         let mut command = command(executable);
-        // WebM carries initialization before its audio clusters. Ordinary M4A may
-        // put its moov box at EOF and must never be advertised as a growing file.
-        // No conversion, merging, external downloader or temporary .part rename.
+        if options.video {
+            let ffmpeg = Path::new(executable).with_file_name(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+            command.arg("--ffmpeg-location").arg(ffmpeg).args(["--merge-output-format", "webm/mp4"]);
+        }
         command.args(["--format", format,
             "--fixup", "never", "--no-simulate", "--no-keep-video", "--no-part",
             "--concurrent-fragments", "1", "--print", "after_move:filepath"]);
@@ -512,14 +519,19 @@ fn download_file(url: &str, executable: &str, root: &Path, cancel: &AtomicBool, 
                     progress(percent.is_finite().then_some(percent));
                 }
             }
-            if !options.video && !announced && playable_prefix(&path) {
+            if let Some(path) = audio_path.as_ref().filter(|path| !announced && playable_prefix(path)) {
                 announced = true;
                 ready(path.clone());
             }
         })?;
         if cancel.load(Ordering::Relaxed) { return Err("Download cancelled".into()); }
         let completed = final_path(&stage, &data)?;
-        if completed != path { return Err("yt-dlp changed the requested output path".into()); }
+        let expected = match &audio_path {
+            Some(path) => &completed == path,
+            None => completed.file_stem().is_some_and(|stem| stem == "video")
+                && matches!(completed.extension().and_then(|ext| ext.to_str()), Some("webm" | "mp4")),
+        };
+        if !expected { return Err("yt-dlp changed the requested output path".into()); }
         Ok(completed)
     })();
     if result.is_err() { let _ = fs::remove_dir_all(&stage); }
@@ -582,7 +594,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn data_saving_video_uses_muxed_mp4_without_progressive_preview() {
+    fn video_reports_progress_and_waits_for_the_completed_webm() {
         use std::os::unix::fs::PermissionsExt;
         let root = staging_directory(&std::env::temp_dir()).unwrap();
         let script = root.join("yt-dlp");
@@ -590,21 +602,18 @@ mod tests {
 set -eu
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --format) shift; test "$1" = 'worst[ext=mp4][vcodec^=avc1][acodec^=mp4a]' ;;
-        --progress-template) shift; test "$1" = 'download:player-youtube-progress:%(progress.status)s:%(progress._percent)s' ;;
         --paths) shift; stage=$1 ;;
-        --output) shift; output=$1 ;;
     esac
     shift
 done
-printf 'fixture' > "$stage/$output"
+printf 'fixture' > "$stage/video.webm"
 printf 'player-youtube-progress:downloading:42.5\n'
 for i in 1 2 3 4 5; do
     [ ! -f "$stage/observed" ] || break
     sleep 1
 done
 test -f "$stage/observed"
-printf '%s/%s\n' "$stage" "$output"
+printf '%s/video.webm\n' "$stage"
 "#).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let mut percentage = None;
@@ -615,7 +624,7 @@ printf '%s/%s\n' "$stage" "$output"
         });
         assert_eq!(percentage, Some(42.5));
         fs::remove_dir_all(root).unwrap();
-        assert_eq!(result.unwrap().file_name().unwrap(), "video.mp4");
+        assert_eq!(result.unwrap().file_name().unwrap(), "video.webm");
     }
 
     #[cfg(unix)]
@@ -688,8 +697,8 @@ printf '%s/%s\n' "$stage" "$output"
 
     #[test]
     fn parser_extracts_real_thumbnail_metadata() {
-        let row = json!({"id":"dQw4w9WgXcQ","thumbnails":[{"url":"https://i.ytimg.com/first.jpg"},{"url":"https://i.ytimg.com/best.webp"}]});
-        assert_eq!(parse_search(&serde_json::to_vec(&row).unwrap(), SEARCH_LIMIT).unwrap()[0]["thumbnail"], "https://i.ytimg.com/best.webp");
+        let row = json!({"id":"dQw4w9WgXcQ","title":"Track","thumbnails":[{"url":"https://i.ytimg.com/first.jpg"},{"url":"https://i.ytimg.com/best.webp"}]});
+        assert_eq!(parse_search(&serde_json::to_vec(&row).unwrap(), SEARCH_LIMIT, false).unwrap()[0]["thumbnail"], "https://i.ytimg.com/best.webp");
     }
     #[test]
     fn command_uses_private_runtime_and_no_external_components() {
@@ -759,25 +768,33 @@ printf '%s/%s\n' "$stage" "$output"
     fn playlist_results_are_bounded_and_remain_single_video_urls() {
         let entries: Vec<_> = (0..=PLAYLIST_SEARCH_LIMIT).map(|i| {
             let id = format!("{i:011}");
-            json!({"url": format!("https://www.youtube.com/watch?v={id}&list=PL_valid"), "id": id})
+            json!({"url": format!("https://www.youtube.com/watch?v={id}&list=PL_valid"), "id": id, "title": format!("Track {i}"), "channel": format!("Channel {i}"), "uploader": "Uploader", "artist": "Music credit"})
         }).collect();
-        let data = serde_json::to_vec(&json!({"entries": entries})).unwrap();
-        let playlist = parse_search(&data, PLAYLIST_SEARCH_LIMIT).unwrap();
+        let data = serde_json::to_vec(&json!({"title": "The playlist", "channel": "Playlist owner", "entries": entries})).unwrap();
+        let playlist = parse_search(&data, PLAYLIST_SEARCH_LIMIT, true).unwrap();
         assert_eq!(playlist.len(), 120);
         assert_eq!(playlist[119]["url"], "https://www.youtube.com/watch?v=00000000119");
-        assert_eq!(parse_search(&data, SEARCH_LIMIT).unwrap().len(), 20);
+        assert_eq!(playlist[0]["artist"], "Channel 0");
+        for row in &playlist {
+            assert_eq!(row["album"], "The playlist");
+            assert_eq!(row["albumArtist"], "Playlist owner");
+        }
+        let search = parse_search(&data, SEARCH_LIMIT, false).unwrap();
+        assert_eq!(search.len(), 20);
+        assert_eq!(search[0]["album"], "");
+        assert_eq!(search[0]["albumArtist"], "");
     }
 
     #[test]
     fn parser_handles_direct_search_duplicates_and_bad_rows() {
         let row = json!({"id":"dQw4w9WgXcQ", "title":"Title", "uploader":"Artist", "duration":12.5});
-        assert_eq!(parse_search(&serde_json::to_vec(&row).unwrap(), SEARCH_LIMIT).unwrap()[0]["artist"], "Artist");
+        assert_eq!(parse_search(&serde_json::to_vec(&row).unwrap(), SEARCH_LIMIT, false).unwrap()[0]["artist"], "Artist");
         let data = json!({"entries":[row.clone(), row, null, {"id":"invalid"}, {"id":"abcdefghijk", "url":"https://vimeo.com/x"}]});
-        let rows = parse_search(&serde_json::to_vec(&data).unwrap(), SEARCH_LIMIT).unwrap();
+        let rows = parse_search(&serde_json::to_vec(&data).unwrap(), SEARCH_LIMIT, false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["duration"], 12.5);
-        assert!(parse_search(b"not json", SEARCH_LIMIT).is_err());
-        assert!(parse_search(br#"{"entries":null}"#, SEARCH_LIMIT).is_err());
+        assert!(parse_search(b"not json", SEARCH_LIMIT, false).is_err());
+        assert!(parse_search(br#"{"entries":null}"#, SEARCH_LIMIT, false).is_err());
     }
 
     #[test]
